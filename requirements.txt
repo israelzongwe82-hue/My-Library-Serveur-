@@ -1,0 +1,10 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+SQLAlchemy==2.0.40
+pydantic-settings==2.8.1
+PyJWT==2.10.1
+pwdlib[argon2]==0.2.1
+boto3==1.38.8
+python-multipart==0.0.20
+psycopg[binary]==3.2.6
+firebase-admin==6.8.0

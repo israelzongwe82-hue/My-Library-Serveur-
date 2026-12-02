@@ -1,0 +1,8 @@
+.env
+*.db
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.firebase/
+service-account*.json
