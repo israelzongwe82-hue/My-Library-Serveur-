@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 import re, uuid, time
 
 from fastapi import FastAPI, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
 from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session, joinedload
@@ -100,7 +101,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title=settings.app_name, version="1.0.0", lifespan=lifespan)
 app.add_middleware(
-    CORSMiddleware, allow_origins=settings.cors_list, allow_credentials=False,
+    CORSMiddleware, allow_origins=settings.cors_list, allow_origin_regex=r"^null$", allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"]
 )
 
@@ -121,6 +122,24 @@ def public_config():
                          "push_notifications": bool(settings.firebase_service_account_file)}}
 
 # ---------------- ADMIN AUTH ----------------
+class AdminRegisterIn(BaseModel):
+    full_name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(pattern=r"^\+[1-9]\d{7,14}$")
+    password: str = Field(min_length=12, max_length=200)
+    registration_code: str = Field(min_length=1, max_length=200)
+
+@app.post("/api/admin/register", status_code=201)
+def admin_register(data: AdminRegisterIn, db: Session = Depends(get_db)):
+    expected = getattr(settings, "admin_registration_code", "")
+    if not expected or data.registration_code != expected:
+        raise HTTPException(403, "Code d'autorisation incorrect ou non configuré.")
+    if db.query(Admin).filter_by(username=data.phone).first():
+        raise HTTPException(409, "Ce numéro de téléphone possède déjà un compte.")
+    # The existing username column stores the international phone number.
+    admin = Admin(username=data.phone, password_hash=hash_password(data.password))
+    db.add(admin); db.commit()
+    return {"created": True, "phone": data.phone}
+
 @app.post("/api/admin/login", response_model=TokenOut)
 def admin_login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
     check_login_rate(request)
