@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 import re, uuid, time
 
 from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session, joinedload
 
@@ -20,7 +21,7 @@ from app.notifications import send_push
 
 VIDEO_CATEGORIES = ["Enfants", "Chansons", "Films", "Famille", "Autres"]
 AUDIO_CATEGORIES = ["Enfants", "Musique"]
-BOOK_CATEGORIES = ["Enfants", "Éducation", "Famille", "Brochures", "Documents", "Discours", "Étude biblique", "Autres"]
+BOOK_CATEGORIES = ["Bible", "Enfants", "Éducation", "Famille", "Brochures", "Documents", "Discours", "Étude biblique", "Autres"]
 CATEGORIES = {"video": VIDEO_CATEGORIES, "audio": AUDIO_CATEGORIES, "book": BOOK_CATEGORIES}
 LANGUAGES = {"fr": "Français", "en": "English", "sw": "Kiswahili", "cib": "Cibemba"}
 ROLE_SET = {"main", "360p", "480p", "720p", "1080p", "cover"}
@@ -68,7 +69,7 @@ def get_publication(db: Session, publication_id: int):
 def compare_versions(a: str, b: str) -> int:
     def parts(s):
         nums = re.findall(r"\d+", s)
-        return tuple(int(x) for x in nums[:4]) if nums else (0,)
+        return tuple((int(x) for x in nums[:4])) + (0,) * (4 - min(len(nums), 4)) if nums else (0, 0, 0, 0)
     aa, bb = parts(a), parts(b)
     return (aa > bb) - (aa < bb)
 
@@ -105,7 +106,7 @@ app.add_middleware(
 
 @app.get("/")
 def root():
-    return {"service": settings.app_name, "status": "online", "api_version": "1.0.0"}
+    return {"service": settings.app_name, "status": "online", "api_version": "1.0.1", "copyright": "© 2026 KIBWE ZONGWE Israël. Tous droits réservés."}
 
 @app.get("/health")
 def health():
@@ -115,6 +116,7 @@ def health():
 def public_config():
     return {"languages": LANGUAGES, "categories": CATEGORIES,
             "terms_version": settings.app_terms_version, "terms_text": settings.app_terms_text,
+            "copyright": "© 2026 KIBWE ZONGWE Israël. Tous droits réservés.",
             "features": {"publication_versions": True, "video_qualities": ["360p","480p","720p","1080p"],
                          "push_notifications": bool(settings.firebase_service_account_file)}}
 
@@ -203,6 +205,32 @@ def admin_file_upload_url(version_id: int, data: UploadRequest, db: Session = De
             "headers": {"Content-Type": data.content_type}, "expected_size_bytes": data.size_bytes,
             "expires_in": settings.s3_presigned_url_seconds}
 
+@app.post("/api/admin/publications/{publication_id}/cover/upload-url")
+def admin_cover_upload_url(publication_id: int, data: UploadRequest, db: Session = Depends(get_db), admin: Admin = Depends(current_admin)):
+    p = get_publication(db, publication_id)
+    if data.role != "cover":
+        raise HTTPException(422, "Le rôle doit être cover")
+    if not data.content_type.startswith("image/"):
+        raise HTTPException(422, "La couverture doit être une image")
+    if data.size_bytes > settings.max_upload_bytes:
+        raise HTTPException(413, "Image trop volumineuse")
+    version = current_version(p)
+    if not version:
+        raise HTTPException(409, "Publiez d'abord une première version avant de remplacer la couverture")
+    for old in list(version.files):
+        if old.role == "cover":
+            delete(old.storage_key)
+            db.delete(old)
+    db.flush()
+    key = f"library/publications/{p.id}/v{version.version_number}/cover_{uuid.uuid4().hex}_{safe_name(data.filename)}"
+    url = presigned_upload(key, data.content_type)
+    f = PublicationFile(version_id=version.id, role="cover", filename=safe_name(data.filename),
+                        content_type=data.content_type, size_bytes=data.size_bytes, storage_key=key, uploaded=False)
+    db.add(f); db.commit(); db.refresh(f)
+    return {"file_id": f.id, "upload_url": url, "method": "PUT",
+            "headers": {"Content-Type": data.content_type}, "expected_size_bytes": data.size_bytes}
+
+
 @app.post("/api/admin/files/{file_id}/confirm")
 def admin_confirm_upload(file_id: int, db: Session = Depends(get_db), admin: Admin = Depends(current_admin)):
     f = db.get(PublicationFile, file_id)
@@ -212,6 +240,13 @@ def admin_confirm_upload(file_id: int, db: Session = Depends(get_db), admin: Adm
     if actual != f.size_bytes:
         raise HTTPException(400, f"Taille reçue incorrecte : {actual} octets au lieu de {f.size_bytes}")
     f.uploaded = True
+    if f.role == "cover":
+        publication = f.version.publication
+        old_key = publication.cover_key
+        publication.cover_key = f.storage_key
+        if old_key and old_key != f.storage_key:
+            # Keep the new cover as the active one; remove the previous object.
+            delete(old_key)
     db.commit()
     return {"status": "uploaded", "size_bytes": actual}
 
@@ -275,7 +310,7 @@ def public_catalogue(kind: str | None = None, category: str | None = None,
         if not v: continue
         result.append({"id": p.id, "title": p.title, "description": p.description,
             "kind": p.kind, "category": p.category, "language": p.language,
-            "cover_available": bool(p.cover_key), "downloads": p.downloads,
+            "cover_available": bool(p.cover_key), "cover_url": f"{settings.public_base_url.rstrip('/')}/api/publications/{p.id}/cover" if p.cover_key else None, "downloads": p.downloads,
             "current_version": v.version_number, "version_notes": v.notes,
             "updated_at": p.updated_at,
             "files": [{"role": f.role, "filename": f.filename, "content_type": f.content_type,
@@ -289,10 +324,17 @@ def public_publication_detail(publication_id: int, db: Session = Depends(get_db)
     v = current_version(p)
     if not v: raise HTTPException(404, "Aucune version publiée")
     return {"id": p.id, "title": p.title, "description": p.description, "kind": p.kind,
-            "category": p.category, "language": p.language, "current_version": v.version_number,
+            "category": p.category, "language": p.language, "cover_url": f"{settings.public_base_url.rstrip('/')}/api/publications/{p.id}/cover" if p.cover_key else None, "current_version": v.version_number,
             "version_notes": v.notes, "updated_at": p.updated_at,
             "files": [{"role": f.role, "filename": f.filename, "content_type": f.content_type,
                        "size_bytes": f.size_bytes} for f in v.files]}
+
+@app.get("/api/publications/{publication_id}/cover")
+def public_cover(publication_id: int, db: Session = Depends(get_db)):
+    p = get_publication(db, publication_id)
+    if not p.published or not p.cover_key:
+        raise HTTPException(404, "Couverture introuvable")
+    return RedirectResponse(presigned_download(p.cover_key), status_code=307)
 
 @app.get("/api/publications/{publication_id}/download/{role}")
 def public_download(publication_id: int, role: str, db: Session = Depends(get_db)):
